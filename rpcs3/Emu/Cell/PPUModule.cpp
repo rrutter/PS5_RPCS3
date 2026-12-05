@@ -1503,6 +1503,47 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 				// Alternative patch
 				g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
 			}
+
+			// [Heavenly Sword] Baked-in fix for the mid-action freeze. This is a genuine
+			// race in the GAME's own code (not an emulation bug; the emulation here is
+			// correct). The Havok collision workers (physics_collide_spu_ps3) refill a
+			// private block cache from a shared supply slot: a worker that finds its slot
+			// empty asks the PPU "memserv" helper for a refill ONCE (a local r18 flag),
+			// then sleeps on the slot until it changes. Under emulator timing the refill
+			// can be consumed by another worker before this one wakes; it then sees an
+			// empty slot with r18 already set, never re-asks, and sleeps forever -- and
+			// the main thread, waiting for every worker to finish, deadlocks. On hardware
+			// the window is a few hundred cycles; here it is stretched wide. The fix: make
+			// a worker re-ask whenever the slot is empty and not busy, instead of only
+			// once. One instruction; verified in the native recompile (freeze eliminated
+			// over extended play). Baked in because the PS5 build has no patch-manager UI.
+			//
+			// LS 0x1A3AC:  brz $r18, 0x1A658 (0x20005592)  ->  brnz $r8, 0x1A658 (0x21005588)
+			// ($r8 = "slot empty AND not busy", computed at 0x1A348; branch target unchanged.)
+			if (hash == "SPU-5a40e927095145ed96e9dcae443a9e0daf1cef59" && prog.p_type == 0x1u /* PT_LOAD */)
+			{
+				constexpr u32 fix_ls       = 0x1A3AC;
+				constexpr u32 fix_original = 0x20005592;   // brz  $r18, 0x1A658 (ask only if not asked yet)
+				constexpr u32 fix_patched  = 0x21005588;   // brnz $r8,  0x1A658 (re-ask while empty & not busy)
+				if (fix_ls >= prog.p_vaddr && fix_ls + 4 <= prog.p_vaddr + prog.p_filesz)
+				{
+					// Same host mapping the patch engine uses above: elf_header + p_offset + addr.
+					be_t<u32>* const word = reinterpret_cast<be_t<u32>*>(reinterpret_cast<u8*>(elf_header) + prog.p_offset + fix_ls);
+					const u32 cur = *word;
+					if (cur == fix_original)
+					{
+						*word = fix_patched;
+						applied.push_back(fix_ls);
+						ppu_loader.success("Heavenly Sword: applied the baked-in SPURS collision memserv freeze fix (collide SPU @LS 0x1A3AC)");
+					}
+					else if (cur != fix_patched)
+					{
+						// The content hash matched but the target word did not: leave it untouched
+						// rather than risk writing into the wrong place.
+						ppu_loader.warning("Heavenly Sword: memserv freeze fix matched the collide program but @0x1A3AC held 0x%08X (expected 0x%08X); not patched", cur, fix_original);
+					}
+				}
+			}
 		}
 
 		if (applied.empty())
